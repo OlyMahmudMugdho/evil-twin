@@ -1,0 +1,90 @@
+
+name: ESP32-S3 Firmware Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Configure Arduino CLI
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://espressif.github.io/arduino-esp32/package_esp32_index.json
+
+      - name: Install ESP32-S3 platform
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Compile firmware
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3 \
+            --build-path build \
+            --export-binaries \
+            .
+
+      - name: Install esptool
+        run: |
+          pip install esptool==4.8.1
+
+      - name: Merge firmware binaries
+        shell: bash
+        run: |
+          set -e
+
+          BOOTLOADER=$(find build -name '*.bootloader.bin' -print -quit)
+          PARTITIONS=$(find build -name '*.partitions.bin' -print -quit)
+          APP=$(find build -maxdepth 1 -name '*.bin' \
+            ! -name '*.bootloader.bin' \
+            ! -name '*.partitions.bin' \
+            -print -quit)
+
+          if [[ -z "$BOOTLOADER" || -z "$PARTITIONS" || -z "$APP" ]]; then
+            echo "Required firmware binaries not found"
+            find build -type f -name '*.bin'
+            exit 1
+          fi
+
+          echo "Bootloader: $BOOTLOADER"
+          echo "Partitions: $PARTITIONS"
+          echo "Application: $APP"
+
+          esptool.py --chip esp32s3 merge_bin \
+            -o firmware-merged.bin \
+            --flash_mode dio \
+            --flash_size 8MB \
+            0x1000 "$BOOTLOADER" \
+            0x8000 "$PARTITIONS" \
+            0x10000 "$APP"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-firmware
+          path: |
+            firmware-merged.bin
+            build/*.bin
+          if-no-files-found: error
+          retention-days: 30

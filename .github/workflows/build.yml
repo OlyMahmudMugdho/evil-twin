@@ -1,9 +1,10 @@
 
-name: ESP32-S3 Firmware Build
+name: ESP32-S3 N16R8 Firmware Build
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -12,57 +13,108 @@ permissions:
 
 jobs:
   build:
+    name: Build ESP32-S3 Firmware
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Setup Python
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
+      # 3. Install Arduino CLI
       - name: Install Arduino CLI
         uses: arduino/setup-arduino-cli@v2
 
+      # 4. Configure Arduino CLI
       - name: Configure Arduino CLI
         run: |
           arduino-cli config init
+
           arduino-cli config add board_manager.additional_urls \
             https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
-      - name: Install ESP32-S3 platform
+      # 5. Install ESP32 Arduino Core
+      - name: Install ESP32 Core
         run: |
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
 
-      - name: Compile firmware
+      # 6. Prepare root-level INO sketch
+      - name: Prepare Arduino Sketch
+        run: |
+          set -e
+
+          INO=$(find . -maxdepth 1 -type f -name '*.ino' -print -quit)
+
+          if [ -z "$INO" ]; then
+            echo "ERROR: No .ino file found in repository root"
+            exit 1
+          fi
+
+          SKETCH_NAME=$(basename "$INO" .ino)
+
+          mkdir -p "/tmp/$SKETCH_NAME"
+
+          cp "$INO" "/tmp/$SKETCH_NAME/$SKETCH_NAME.ino"
+
+          # Copy additional source files
+          for ext in cpp c h hpp; do
+            find . -maxdepth 1 -type f -name "*.$ext" \
+              -exec cp {} "/tmp/$SKETCH_NAME/" \;
+          done
+
+          echo "SKETCH_NAME=$SKETCH_NAME" >> "$GITHUB_ENV"
+          echo "SKETCH_DIR=/tmp/$SKETCH_NAME" >> "$GITHUB_ENV"
+
+          echo "Prepared sketch: $SKETCH_NAME"
+
+      # 7. Compile ESP32-S3 N16R8
+      - name: Compile Firmware
         run: |
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32s3 \
-            --build-path build \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi \
+            --build-path "$GITHUB_WORKSPACE/build" \
             --export-binaries \
-            .
+            "$SKETCH_DIR"
 
+      # 8. Install esptool
       - name: Install esptool
         run: |
           pip install esptool==4.8.1
 
-      - name: Merge firmware binaries
-        shell: bash
+      # 9. Merge firmware
+      - name: Merge Firmware Binaries
         run: |
           set -e
 
-          BOOTLOADER=$(find build -name '*.bootloader.bin' -print -quit)
-          PARTITIONS=$(find build -name '*.partitions.bin' -print -quit)
+          BOOTLOADER=$(find build -maxdepth 1 \
+            -name '*.bootloader.bin' -print -quit)
+
+          PARTITIONS=$(find build -maxdepth 1 \
+            -name '*.partitions.bin' -print -quit)
+
           APP=$(find build -maxdepth 1 -name '*.bin' \
             ! -name '*.bootloader.bin' \
             ! -name '*.partitions.bin' \
             -print -quit)
 
-          if [[ -z "$BOOTLOADER" || -z "$PARTITIONS" || -z "$APP" ]]; then
-            echo "Required firmware binaries not found"
+          ESP32_CORE="$HOME/.arduino15/packages/esp32/hardware/esp32"
+
+          BOOT_APP0=$(find "$ESP32_CORE" \
+            -path '*/tools/partitions/boot_app0.bin' \
+            -print -quit)
+
+          if [ -z "$BOOTLOADER" ] || \
+             [ -z "$PARTITIONS" ] || \
+             [ -z "$APP" ] || \
+             [ -z "$BOOT_APP0" ]; then
+            echo "ERROR: Required firmware binaries missing"
             find build -type f -name '*.bin'
             exit 1
           fi
@@ -70,21 +122,31 @@ jobs:
           echo "Bootloader: $BOOTLOADER"
           echo "Partitions: $PARTITIONS"
           echo "Application: $APP"
+          echo "Boot app0: $BOOT_APP0"
 
-          esptool.py --chip esp32s3 merge_bin \
-            -o firmware-merged.bin \
-            --flash_mode dio \
-            --flash_size 8MB \
-            0x1000 "$BOOTLOADER" \
+          python -m esptool \
+            --chip esp32s3 \
+            merge-bin \
+            --output firmware-merged.bin \
+            --flash-mode keep \
+            --flash-size keep \
+            0x0 "$BOOTLOADER" \
             0x8000 "$PARTITIONS" \
+            0xe000 "$BOOT_APP0" \
             0x10000 "$APP"
 
-      - name: Upload firmware artifact
+      # 10. Display firmware information
+      - name: Firmware Information
+        run: |
+          echo "Firmware build completed!"
+          ls -lh firmware-merged.bin
+          sha256sum firmware-merged.bin
+
+      # 11. Upload firmware artifact
+      - name: Upload Firmware
         uses: actions/upload-artifact@v4
         with:
-          name: esp32s3-firmware
-          path: |
-            firmware-merged.bin
-            build/*.bin
+          name: ESP32-S3-N16R8-Firmware
+          path: firmware-merged.bin
           if-no-files-found: error
           retention-days: 30
